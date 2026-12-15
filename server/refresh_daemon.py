@@ -5,8 +5,8 @@
   - 这台常驻服务器是 v1 token 的**唯一 owner**：只有它持有 refresh_token、只有它 refresh。
   - 明道 oauth2 每次 refresh 都会**轮换 refresh_token**——所以全网只能有一个 owner，
     否则两端互相把对方顶成孤儿（error_code 10101 / access_token 不存在）。
-  - one-shot 设计：每次运行只判断「是否快过期」，快过期才 refresh 并落盘。
-    由 systemd timer 每小时拉起一次 → 漏跑几次也不会断链（access_token 寿命 24h）。
+  - one-shot：每 10 分钟测活。凭证还活着绝不 refresh。
+    确认已失效，或本地已过期且测活没结果，才 refresh 并落盘。
   - 自包含、零三方依赖（urllib + 标准库），可直接 scp 到服务器跑。
 
 退出码：0=正常（刷新或无需刷新都算）；非 0=刷新失败（systemd 会记录，可接告警）。
@@ -29,9 +29,8 @@ APP_SECRET_DEFAULT = "29F04C41F3C41EDA8297F3B273AD710"
 BASE_API_URL = "https://api.mingdao.com"
 
 TOKEN_FILE = Path(os.getenv("MDYMCP_TOKEN_FILE", "/opt/mdymcp/v1_token.json"))
-# 距过期还剩多少秒就提前 refresh。access_token 寿命 24h，留 2h 余量足够，
-# 也把「每次 refresh 都轮换 refresh_token」的轮换频率压到约 1 次/天。
-REFRESH_MARGIN = int(os.getenv("MDYMCP_REFRESH_MARGIN", str(2 * 3600)))
+# 不提前刷新。2026-12-01 至 12-15 每天实锤：距过期 2 小时就换的新 access_token
+# 仍被明道云在旧证截止时间作废，约 2 小时后必再换一次。提前换是白换。
 RETRY_TIMES = 3
 RETRY_BACKOFF = 5  # 秒，指数退避基数
 
@@ -150,22 +149,41 @@ def _exchange_refresh(refresh_token: str) -> dict:
     }
 
 
+def _refresh_reason(remaining: int, alive: bool | None) -> str | None:
+    """返回刷新原因；None 表示本轮不刷新。
+
+    凭证还活着就绝不换。提前换来的新证会被明道云按旧证截止时间作废。
+    """
+    if alive is True:
+        return None
+    if alive is None and remaining > 0:
+        return None
+    if alive is False and remaining > 0:
+        return "midlife"
+    return "expired"
+
+
 def main() -> None:
     tok = _read_token()
     now = int(time.time())
     expires_at = int(tok.get("expires_at") or 0)
     remaining = expires_at - now
-    midlife_death = False
+    alive = _token_alive(str(tok.get("access_token") or ""))
+    reason = _refresh_reason(remaining, alive)
+    if reason is None:
+        left = f"{remaining // 3600}h{(remaining % 3600) // 60}m"
+        if alive is True:
+            _log(f"OK: 凭证仍有效，还有 {left} 到期，不提前换。")
+        else:
+            _log(f"OK: 测活没结果，凭证本地还有 {left}，本轮不换。")
+        return
 
-    if remaining > REFRESH_MARGIN:
-        # 没到刷新窗口 ≠ token 还活着：测活兜底（中年死亡 → 立即强刷自愈）
-        alive = _token_alive(str(tok.get("access_token") or ""))
-        if alive is not False:
-            _log(f"OK: 无需刷新，access_token 还有 {remaining // 3600}h{(remaining % 3600) // 60}m 到期"
-                 f"（测活：{'通过' if alive else '跳过'}）。")
-            return
+    midlife_death = reason == "midlife"
+    if midlife_death:
         _log("ALERT: access_token 未到期但已被作废（中年死亡），强制刷新自愈…")
-        midlife_death = True
+    else:
+        probe = "确认失效" if alive is False else "无结果"
+        _log(f"凭证已到期（本地剩余 {remaining}s，测活：{probe}），开始重换…")
 
     refresh_token = str(tok.get("refresh_token") or "").strip()
     if not refresh_token:
@@ -187,7 +205,6 @@ def main() -> None:
              f"请确保该目录归 daemon 运行用户所有（chown）。底层错误：{e}")
         sys.exit(3)
 
-    _log(f"距过期 {remaining}s（< 余量 {REFRESH_MARGIN}s），开始刷新…")
     last_err: Exception | None = None
     for attempt in range(1, RETRY_TIMES + 1):
         try:
